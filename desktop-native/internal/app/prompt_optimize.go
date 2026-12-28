@@ -169,7 +169,10 @@ func cmpRefUnmaterializeForDraft(text string, orig []cmpRefToken) (string, []cmp
 
 // poAction renders the Alma Chat prompt-optimize button (and 1-click Undo button
 // right after an optimization) immediately to the left of the voice/mic button.
-func (a *App) poAction(c *ui.Context, p *theme.Palette, key, model string, text *string, busy bool) {
+// Streaming a reply does not disable optimization: users can optimize a steer or
+// queued follow-up draft while a turn runs; only submitting (creating a new
+// thread or side chat) disables it.
+func (a *App) poAction(c *ui.Context, p *theme.Palette, key, model string, text *string, submitting bool) {
 	slot := "chat:" + key
 	e := a.poEntry(slot)
 	// Clear undo state once the user manually edits or clears the optimized draft.
@@ -181,9 +184,9 @@ func (a *App) poAction(c *ui.Context, p *theme.Palette, key, model string, text 
 	if !loading && e.undo == nil && !a.featOn(featOptimize) { // features_shown.go
 		return
 	}
-	canUndo := !loading && e.undo != nil && !busy
+	canUndo := !loading && e.undo != nil && !submitting
 	hasDraft := strings.TrimSpace(*text) != ""
-	disabled := !loading && (busy || !hasDraft || a.client == nil)
+	disabled := !loading && (submitting || !hasDraft || a.client == nil)
 
 	if canUndo {
 		undoLabel := i18n.T("chat.undoOptimizePrompt", "Undo optimization")
