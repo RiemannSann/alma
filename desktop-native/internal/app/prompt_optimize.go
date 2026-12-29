@@ -97,6 +97,10 @@ func poErrorText(err error) string {
 	return base
 }
 
+func poDraftChangedText() string {
+	return i18n.T("chat.optimizePromptDiscarded", "Draft changed — optimization discarded")
+}
+
 // cmpRefUnmaterializeForDraft turns inline @[label](alma://...) references in an
 // optimized prompt back into clean @label composer chips while preserving token
 // metadata from the pre-optimization draft.
@@ -310,12 +314,16 @@ func (a *App) poStartChat(key, model, raw string) {
 				a.showError(poErrorText(err))
 				return
 			}
-			// Do not clobber text the user manually edited or submitted mid-flight.
-			if a.draft[key] != raw {
+			if (key == "" && a.cmp.submitting) || (ux34IsDraftKey(key) && ux34Busy[key]) {
 				return
 			}
 			plain, nextTokens := cmpRefUnmaterializeForDraft(res.Prompt, origTokens)
 			if strings.TrimSpace(plain) == "" {
+				return
+			}
+			// Do not clobber text the user manually edited mid-flight.
+			if a.draft[key] != raw {
+				a.showToast(poDraftChangedText())
 				return
 			}
 			cur.undo = &promptOptUndo{
@@ -444,10 +452,15 @@ func (a *App) poStartHerdr(paneKey string, d *hdcDraft) {
 				a.showError(poErrorText(err))
 				return
 			}
-			if d.sending || d.text != raw {
+			if d.sending {
 				return
 			}
 			if strings.TrimSpace(res.Prompt) == "" {
+				return
+			}
+			// Do not clobber text the user manually edited mid-flight.
+			if d.text != raw {
+				a.showToast(poDraftChangedText())
 				return
 			}
 			cur.undo = &promptOptUndo{

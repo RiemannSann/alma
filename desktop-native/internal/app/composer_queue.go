@@ -125,6 +125,7 @@ func (a *App) cmpQueueRow(c *ui.Context, p *theme.Palette, key string, m *cmpQue
 			}
 		})
 		if eb.Clicked() {
+			a.poCancel("chat:"+key, true)
 			a.cmp.editID, a.cmp.editText = m.id, m.content
 		}
 		if generating {

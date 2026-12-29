@@ -222,6 +222,9 @@ func (a *App) composer(c *ui.Context, p *theme.Palette, home bool) {
 				}
 				st, en := k.Selection()
 				if s, ok := cmpHistory.Step(key, k.Key, k.Mods, k.Text(), st, en); ok { // composer_history.go
+					if s != k.Text() {
+						a.poCancel("chat:"+key, true)
+					}
 					k.SetText(s)
 					a.draft[key] = s
 					a.cmp.caret, a.cmp.caretKey = utf8.RuneCountInString(s), key

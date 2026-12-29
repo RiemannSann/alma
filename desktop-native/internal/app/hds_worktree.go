@@ -501,6 +501,7 @@ func (a *App) hdsCreate(cr *hdsCreating, worktree bool) {
 				// pane with the unsent draft restored instead of risking a
 				// duplicate worktree on retry (e.g. an agent trust prompt).
 				if lazy && id != "" {
+					a.poCancel("herdr:"+cr.host+":"+cr.id, true)
 					if mine {
 						s.creating = nil
 					}
@@ -531,6 +532,9 @@ func (a *App) hdsCreate(cr *hdsCreating, worktree bool) {
 				if mine {
 					s.creating = nil
 				}
+				if lazy {
+					a.poCancel("herdr:"+cr.host+":"+cr.id, true)
+				}
 				a.pushToast(toastError, i18n.T("herdr.newTab.failed", "Couldn't open a new tab: {{error}}", "error", err.Error()), "")
 				return
 			}
@@ -545,6 +549,7 @@ func (a *App) hdsCreate(cr *hdsCreating, worktree bool) {
 				a.hdsSetPaneGroup(cr.host, cr.store, id, cr.group)
 			}
 			if lazy {
+				a.poCancel("herdr:"+cr.host+":"+cr.id, true)
 				key := cr.host + ":" + id
 				hdc := a.hdcSt()
 				hdcHistory.Add(key, typed)
@@ -610,6 +615,7 @@ func (a *App) hdsLazySubmit(cr *hdsCreating, sel hdsSel) {
 	cr.pendingTyped = typed
 	cr.pendingAtts = atts
 	cr.pendingItem = herdr.ChatItem{ID: "sending:wt", Kind: herdr.KindUser, Text: msg, Time: time.Now()}
+	a.poCancel("herdr:"+cr.host+":"+cr.id, true)
 	d.text, d.atts, d.caret, d.err = "", nil, 0, ""
 	if cr.launch != nil {
 		cr.launch.mpop.open, cr.launch.epop.open = false, false
