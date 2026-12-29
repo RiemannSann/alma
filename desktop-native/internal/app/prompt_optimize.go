@@ -382,31 +382,45 @@ func (a *App) poChatAttachments(key string) []string {
 // poChatWorkspace returns a compact non-sensitive workspace label for the chat
 // thread when one is already loaded in memory (without triggering network I/O).
 func (a *App) poChatWorkspace(key string) string {
-	if a.cmp.ws == nil {
-		return ""
+	if ux34IsDraftKey(key) {
+		if ref := a.ux34RefOf(key); ref != nil {
+			return poCleanBaseName("", ref.Cwd)
+		}
 	}
 	id := a.cmpWsSelection(key).id
 	if id == "" {
-		return ""
-	}
-	w := a.cmp.ws
-	var ws *api.CmpWorkspace
-	for i := range w.list {
-		if w.list[i].ID == id {
-			ws = &w.list[i]
-			break
+		if base, ok := ux34DraftBase(key); ok && base != "" {
+			id = a.cmpWsSelection(base).id
 		}
 	}
-	if ws == nil {
-		ws = w.byID[id]
-	}
-	if ws == nil {
+	if id == "" {
 		return ""
 	}
-	if name := strings.TrimSpace(ws.Name); name != "" {
-		return name
+	if w := a.cmp.ws; w != nil {
+		var ws *api.CmpWorkspace
+		for i := range w.list {
+			if w.list[i].ID == id {
+				ws = &w.list[i]
+				break
+			}
+		}
+		if ws == nil {
+			ws = w.byID[id]
+		}
+		if ws != nil {
+			if name := strings.TrimSpace(ws.Name); name != "" {
+				return name
+			}
+			return poCleanBaseName("", ws.Path)
+		}
 	}
-	return poCleanBaseName("", ws.Path)
+	if ws := a.sbWorkspace(id); ws != nil {
+		if name := strings.TrimSpace(ws.Name); name != "" {
+			return name
+		}
+		return poCleanBaseName("", ws.Path)
+	}
+	return ""
 }
 
 // poHerdrAttachments builds compact, non-sensitive attachment labels for herdr mode.
@@ -725,11 +739,15 @@ func (a *App) poStartChat(key, model, raw string) {
 	}
 	origSkills := poExtractSkillTokens(raw, a.cmpSkillNames())
 	materialized := a.cmpRefMaterialize(key, raw)
+	threadID := key
+	if base, ok := ux34DraftBase(key); ok {
+		threadID = base
+	}
 	cl := a.client
 	req := api.PromptOptimizeRequest{
 		Prompt:      materialized,
 		Model:       model,
-		ThreadID:    key,
+		ThreadID:    threadID,
 		Mode:        "chat",
 		Attachments: a.poChatAttachments(key),
 		Workspace:   a.poChatWorkspace(key),
@@ -749,7 +767,7 @@ func (a *App) poStartChat(key, model, raw string) {
 			snap := buf.String()
 			a.update(func() {
 				cur := a.po.entries[slot]
-				if cur == nil || cur.gen != gen || !cur.loading {
+				if cur != e || cur.gen != gen || !cur.loading {
 					return
 				}
 				cur.streamed = snap
@@ -758,7 +776,7 @@ func (a *App) poStartChat(key, model, raw string) {
 		cancel()
 		a.update(func() {
 			cur := a.po.entries[slot]
-			if cur == nil || cur.gen != gen {
+			if cur != e || cur.gen != gen {
 				return
 			}
 			cur.loading = false
@@ -930,7 +948,7 @@ func (a *App) poStartHerdr(ps *hdcPaneSt, d *hdcDraft) {
 			snap := buf.String()
 			a.update(func() {
 				cur := a.po.entries[slot]
-				if cur == nil || cur.gen != gen || !cur.loading {
+				if cur != e || cur.gen != gen || !cur.loading {
 					return
 				}
 				cur.streamed = snap
@@ -939,7 +957,7 @@ func (a *App) poStartHerdr(ps *hdcPaneSt, d *hdcDraft) {
 		cancel()
 		a.update(func() {
 			cur := a.po.entries[slot]
-			if cur == nil || cur.gen != gen {
+			if cur != e || cur.gen != gen {
 				return
 			}
 			cur.loading = false

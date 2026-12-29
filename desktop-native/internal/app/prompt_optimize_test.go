@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -784,5 +785,421 @@ func TestPromptOptimizeKeyboardShortcutAndZeroConflicts(t *testing.T) {
 	a.settingsTree = map[string]any{"keybindings": map[string]any{"optimizePrompt": ""}}
 	if tip := a.poTipWithShortcut("Optimize prompt"); tip != "Optimize prompt" {
 		t.Fatalf("unassigned shortcut should not appear in tooltip, got %q", tip)
+	}
+}
+
+func TestPromptOptimizeBlankSideChatThreadIDAndWorkspace(t *testing.T) {
+	t.Setenv("ALMA_NATIVE_PREFS", filepath.Join(t.TempDir(), "prefs.json"))
+	ux34Sides = map[string]*ux34Side{}
+	defer func() {
+		ux34Sides = nil
+		clear(ux34Busy)
+	}()
+
+	var mu sync.Mutex
+	var gotReqs []api.PromptOptimizeRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/prompt/optimize" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		var req api.PromptOptimizeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		gotReqs = append(gotReqs, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(api.PromptOptimizeResponse{
+			Prompt: "Optimized: " + req.Prompt,
+			Model:  "openai:gpt-4o-mini",
+		})
+	}))
+	defer srv.Close()
+
+	a := New()
+	a.client = api.NewClient(srv.URL)
+	posts := make(chan func(), 16)
+	a.post = func(fn func()) { posts <- fn }
+	drain := func() {
+		t.Helper()
+		select {
+		case fn := <-posts:
+			fn()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for async optimize callback")
+		}
+	}
+
+	wsID := "ws-parent"
+	a.threads = []api.Thread{{ID: "th-parent", WorkspaceID: &wsID}}
+	a.cmp.ws = &cmpWsState{
+		list: []api.CmpWorkspace{{ID: "ws-parent", Name: "alma", Path: "/Users/dev/alma"}},
+	}
+	a.draft["th-parent"] = "main thread draft untouched"
+
+	// 1. Primary blank side chat key ("__ux34_side__:th-parent") resolves parent ThreadID and workspace.
+	draftKey := ux34DraftKey("th-parent")
+	a.draft[draftKey] = "explain why this happens"
+	a.poStartChat(draftKey, "openai:gpt-5", a.draft[draftKey])
+	drain()
+
+	mu.Lock()
+	req1 := gotReqs[0]
+	mu.Unlock()
+	if req1.ThreadID != "th-parent" {
+		t.Fatalf("blank side chat ThreadID = %q, want %q", req1.ThreadID, "th-parent")
+	}
+	if req1.Workspace != "alma" {
+		t.Fatalf("blank side chat Workspace = %q, want %q", req1.Workspace, "alma")
+	}
+	if a.draft[draftKey] != "Optimized: explain why this happens" {
+		t.Fatalf("blank side chat draft = %q, want optimized prompt", a.draft[draftKey])
+	}
+	if a.draft["th-parent"] != "main thread draft untouched" {
+		t.Fatalf("parent thread draft was mutated: %q", a.draft["th-parent"])
+	}
+	if _, leaked := a.po.entries["chat:th-parent"]; leaked {
+		t.Fatal("parent thread prompt optimizer slot was touched by blank side chat")
+	}
+
+	// 2. Numbered blank side chat tab ("__ux34_side__:th-parent\x1f2") and sidebar workspace fallback (cmp.ws == nil).
+	a.cmp.ws = nil
+	a.sb.workspaces = []api.Workspace{{ID: "ws-parent", Name: "alma-sb", Path: "/Users/dev/alma-sb"}}
+	draftKey2 := ux34DraftKey("th-parent") + ux34DraftSep + "2"
+	a.draft[draftKey2] = "second side draft"
+	a.poStartChat(draftKey2, "openai:gpt-5", a.draft[draftKey2])
+	drain()
+
+	mu.Lock()
+	req2 := gotReqs[1]
+	mu.Unlock()
+	if req2.ThreadID != "th-parent" {
+		t.Fatalf("numbered blank side chat ThreadID = %q, want %q", req2.ThreadID, "th-parent")
+	}
+	if req2.Workspace != "alma-sb" {
+		t.Fatalf("sidebar fallback Workspace = %q, want %q", req2.Workspace, "alma-sb")
+	}
+	if a.draft[draftKey2] != "Optimized: second side draft" {
+		t.Fatalf("numbered blank side chat draft = %q", a.draft[draftKey2])
+	}
+
+	// 3. Coding-agent session blank side chat sends empty ThreadID (never synthetic draft key)
+	// and uses ref.Cwd basename rather than home defaultWorkspaceId.
+	a.settingsTree = map[string]any{"general": map[string]any{"defaultWorkspaceId": "ws-parent"}}
+	agentRef := &ux34Agent{Host: "local", Pane: "p1", Session: "sess-1", Agent: "Claude", Cwd: "/Users/dev/repos/agent-repo"}
+	agentParent := agentRef.parent()
+	a.ux34S().agents = map[string]*ux34Agent{agentParent: agentRef}
+	agentDraft := ux34DraftKey(agentParent)
+	a.draft[agentDraft] = "check agent diff"
+	a.poStartChat(agentDraft, "openai:gpt-5", a.draft[agentDraft])
+	drain()
+
+	mu.Lock()
+	req3 := gotReqs[2]
+	mu.Unlock()
+	if req3.ThreadID != "" {
+		t.Fatalf("agent blank side chat ThreadID = %q, want empty", req3.ThreadID)
+	}
+	if req3.Workspace != "agent-repo" {
+		t.Fatalf("agent blank side chat Workspace = %q, want %q", req3.Workspace, "agent-repo")
+	}
+	if a.draft[agentDraft] != "Optimized: check agent diff" {
+		t.Fatalf("agent blank side chat draft = %q", a.draft[agentDraft])
+	}
+}
+
+func TestPromptOptimizeUx34DropDraftCancelsAndDeletesSlot(t *testing.T) {
+	t.Setenv("ALMA_NATIVE_PREFS", filepath.Join(t.TempDir(), "prefs.json"))
+	ux34Sides = map[string]*ux34Side{}
+	defer func() {
+		ux34Sides = nil
+		clear(ux34Busy)
+	}()
+
+	var reqCount atomic.Int32
+	req1Started := make(chan struct{}, 1)
+	req1Canceled := make(chan struct{}, 1)
+	req2Started := make(chan struct{}, 1)
+	releaseReq2 := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		if n == 1 {
+			select {
+			case req1Started <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case req1Canceled <- struct{}{}:
+			default:
+			}
+			return
+		}
+		select {
+		case req2Started <- struct{}{}:
+		default:
+		}
+		<-releaseReq2
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(api.PromptOptimizeResponse{Prompt: "fresh optimized prompt"})
+	}))
+	defer func() {
+		select {
+		case <-releaseReq2:
+		default:
+			close(releaseReq2)
+		}
+		srv.Close()
+	}()
+
+	a := New()
+	a.client = api.NewClient(srv.URL)
+	posts := make(chan func(), 16)
+	a.post = func(fn func()) { posts <- fn }
+
+	draftKey := ux34DraftKey("th-drop")
+	slot := "chat:" + draftKey
+
+	// Seed an existing undo stack AND an in-flight optimization on the blank side chat.
+	poPushUndo(a.poEntry(slot), promptOptUndo{original: "old raw", optimized: "reused text"})
+	a.draft[draftKey] = "reused text"
+	a.poStartChat(draftKey, "openai:gpt-5", "reused text")
+	select {
+	case <-req1Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never received first optimize request")
+	}
+
+	// Dropping the blank side chat cancels the HTTP request and deletes the slot completely.
+	a.ux34DropDraft(draftKey)
+	if _, exists := a.po.entries[slot]; exists {
+		t.Fatal("ux34DropDraft left prompt optimizer slot behind")
+	}
+	select {
+	case <-req1Canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ux34DropDraft did not cancel in-flight optimize request")
+	}
+
+	// Wait until req1's stale completion callback is queued, WITHOUT draining it yet.
+	var staleCallback func()
+	select {
+	case staleCallback = <-posts:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled req1 callback")
+	}
+
+	// Reopening a blank side chat on the same parent reuses draftKey with clean state (no leaked undo),
+	// and starts a brand-new optimization whose new entry also starts at gen=1 (ABA slot reuse).
+	a.draft[draftKey] = "reused text"
+	if got := a.poEntry(slot).undo; len(got) != 0 {
+		t.Fatalf("leaked undo stack on reopened blank side chat: %+v", got)
+	}
+	a.poStartChat(draftKey, "openai:gpt-5", "reused text")
+	select {
+	case <-req2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never received second optimize request")
+	}
+
+	// Running req1's stale callback now must NOT clear or clobber req2's active loading state.
+	staleCallback()
+	if !a.poEntry(slot).loading {
+		t.Fatal("stale callback from dropped blank side chat corrupted reopened slot loading state")
+	}
+
+	close(releaseReq2)
+	select {
+	case fn := <-posts:
+		fn()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for req2 callback")
+	}
+	if a.draft[draftKey] != "fresh optimized prompt" {
+		t.Fatalf("reopened blank side chat draft = %q, want %q", a.draft[draftKey], "fresh optimized prompt")
+	}
+	if len(a.poEntry(slot).undo) != 1 || a.poEntry(slot).undo[0].original != "reused text" {
+		t.Fatalf("unexpected undo stack on reopened blank side chat: %+v", a.poEntry(slot).undo)
+	}
+}
+
+func TestPromptOptimizeUx34SubmitBlankCancelsInFlight(t *testing.T) {
+	t.Setenv("ALMA_NATIVE_PREFS", filepath.Join(t.TempDir(), "prefs.json"))
+	ux34Sides = map[string]*ux34Side{}
+	defer func() {
+		ux34Sides = nil
+		clear(ux34Busy)
+	}()
+
+	var failBranch atomic.Bool
+	var returnStaleOpt atomic.Bool
+	optStarted := make(chan struct{}, 4)
+	optCanceled := make(chan struct{}, 4)
+	branchStarted := make(chan struct{}, 4)
+	releaseBranch := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/prompt/optimize":
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case optStarted <- struct{}{}:
+			default:
+			}
+			if returnStaleOpt.Load() {
+				_ = json.NewEncoder(w).Encode(api.PromptOptimizeResponse{Prompt: "STALE OVERWRITE"})
+				return
+			}
+			<-r.Context().Done()
+			select {
+			case optCanceled <- struct{}{}:
+			default:
+			}
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/api/threads/th-sub/branch":
+			select {
+			case branchStarted <- struct{}{}:
+			default:
+			}
+			if failBranch.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "branch failed"})
+				return
+			}
+			<-releaseBranch
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "side-sub-1",
+				"title": "Side chat",
+				"model": "p:m1",
+				"messages": []map[string]any{
+					{"id": "c-u1", "threadId": "side-sub-1", "message": map[string]any{"id": "c-u1", "role": "user", "parts": []map[string]any{{"type": "text", "text": "hi"}}}},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/threads":
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		select {
+		case <-releaseBranch:
+		default:
+			close(releaseBranch)
+		}
+		srv.Close()
+	}()
+
+	a := New()
+	a.client = api.NewClient(srv.URL)
+	a.socket = &api.Socket{}
+	a.models = []api.Model{{ProviderID: "p", ID: "m1"}}
+	a.defaultModel = "p:m1"
+	a.threads = []api.Thread{{ID: "th-sub", Title: "Parent", Model: "p:m1"}}
+	a.state("th-sub").data = &api.ThreadWithMessages{
+		Thread:   a.threads[0],
+		Messages: []api.Message{ux34Msg("u1", "user", "hi")},
+	}
+	posts := make(chan func(), 32)
+	a.post = func(fn func()) { posts <- fn }
+
+	draftKey := ux34DraftKey("th-sub")
+	slot := "chat:" + draftKey
+
+	// 1. Direct ux34SubmitBlank cancels in-flight optimization upfront BEFORE branch completes.
+	a.draft[draftKey] = "question while optimizing"
+	poPushUndo(a.poEntry(slot), promptOptUndo{original: "raw0", optimized: "question while optimizing"})
+	a.poStartChat(draftKey, "p:m1", a.draft[draftKey])
+	select {
+	case <-optStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never received optimize request")
+	}
+
+	if ok := a.ux34SubmitBlank("th-sub", draftKey, a.draft[draftKey]); !ok {
+		t.Fatal("ux34SubmitBlank returned false")
+	}
+	if a.poEntry(slot).loading {
+		t.Fatal("expected optimize loading=false immediately after ux34SubmitBlank")
+	}
+	if len(a.poEntry(slot).undo) != 0 {
+		t.Fatalf("expected undo stack cleared immediately on ux34SubmitBlank, got %+v", a.poEntry(slot).undo)
+	}
+	select {
+	case <-optCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ux34SubmitBlank did not cancel in-flight optimize request upfront")
+	}
+	select {
+	case <-branchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("branch request never started")
+	}
+
+	// Complete branch and drain all posted UI updates (optimize cancel + branch completion + fetchThreads).
+	close(releaseBranch)
+	deadline := time.After(3 * time.Second)
+	for ux34Busy[draftKey] {
+		select {
+		case fn := <-posts:
+			fn()
+		case <-deadline:
+			t.Fatal("timed out waiting for ux34SubmitBlank completion")
+		}
+	}
+	// Drain any remaining queued callbacks.
+	for draining := true; draining; {
+		select {
+		case fn := <-posts:
+			fn()
+		default:
+			draining = false
+		}
+	}
+	if _, exists := a.po.entries[slot]; exists {
+		t.Fatal("prompt optimizer slot leaked after ux34SubmitBlank completed")
+	}
+
+	// 2. Even if an optimize response already completed (err==nil) and sits queued in posts
+	// when ux34SubmitBlank runs and its branch fails (restoring a.draft[draftKey] == raw),
+	// upfront poCancel invalidates its gen so the stale response cannot overwrite the draft.
+	failBranch.Store(true)
+	returnStaleOpt.Store(true)
+	a.draft[draftKey] = "retry me"
+	a.poStartChat(draftKey, "p:m1", "retry me")
+	var staleSuccess func()
+	select {
+	case staleSuccess = <-posts:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queued optimize response callback")
+	}
+	if ok := a.ux34SubmitBlank("th-sub", draftKey, "retry me"); !ok {
+		t.Fatal("second ux34SubmitBlank returned false")
+	}
+	deadline = time.After(3 * time.Second)
+	for ux34Busy[draftKey] {
+		select {
+		case fn := <-posts:
+			fn()
+		case <-deadline:
+			t.Fatal("timed out waiting for failed branch callback")
+		}
+	}
+	// Now run the stale err==nil callback after failed branch restored a.draft[draftKey] == "retry me".
+	staleSuccess()
+	for draining := true; draining; {
+		select {
+		case fn := <-posts:
+			fn()
+		default:
+			draining = false
+		}
+	}
+	if a.draft[draftKey] != "retry me" {
+		t.Fatalf("restored draft clobbered by stale optimize callback: %q", a.draft[draftKey])
+	}
+	if e := a.po.entries[slot]; e != nil && (e.loading || len(e.undo) > 0) {
+		t.Fatalf("unexpected optimizer state after stale callback: loading=%v undo=%+v", e.loading, e.undo)
 	}
 }
