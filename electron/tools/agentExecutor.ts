@@ -49,6 +49,7 @@ import { agentTracingService } from '../services/agentTracingService';
 import { acpSessionManager, type ACPSessionConfig } from '../acp-session-manager';
 import { resolveAcpSpawn } from '../acp-utils';
 import { acpAgentKeyEnv, acpAgentModelId, acpAuthMethodFor } from '../acp-launch';
+import { codexEphemeral } from '../codex-ephemeral';
 import { syncAcpSubagentSession, type AcpLanguageModelLike } from '../acp-session-model';
 import { resolveSpawnableCommand } from '../windows-spawn-utils';
 import { buildClaudeCodeAgentEnv } from './agentSpawnEnv';
@@ -86,6 +87,7 @@ import { pluginHooks } from '../plugins/hooks';
 import { prepareSummaryModel } from '../summary-output-cap';
 import { getAIModelByProviderId, getStatelessResponsesProviderOptions } from '../ai-model';
 import { currentLlmSession, subagentSessionId, withSessionHeader } from '../llm-session';
+import { acpSpentUsage } from '../acp-usage';
 import { recordAuxUsage } from '../usage-tracking';
 import { getReasoningProviderOptions, mergeProviderOptions } from '../reasoning-provider-options';
 import type { JSONObject } from '@ai-sdk/provider';
@@ -376,6 +378,7 @@ async function buildACPConfigForProvider(provider: Provider, modelId: string, re
         apiProviderEnv,
         linkedProviderId,
         targetModelId,
+        ephemeral: codexEphemeral(provider, requestThreadId),
     };
 }
 
@@ -2393,22 +2396,25 @@ async function executeAgentRun(
         // Claude chat) were invisible on the usage page before this.
         try {
             const total = await finalResult.totalUsage;
+            // An ACP agent's counts measure its last request; its record takes the whole run.
+            const spent = acpSpentUsage(await finalResult.steps);
             recordAuxUsage(
                 {
                     purpose: 'subagent',
                     modelString: executionModelString ?? 'unknown',
                     threadId: task.parentThreadId ?? threadId ?? null,
                 },
-                total && (total.inputTokens || total.outputTokens)
-                    ? {
-                          inputTokens: total.inputTokens ?? 0,
-                          outputTokens: total.outputTokens ?? 0,
-                          cachedInputTokens: total.inputTokenDetails?.cacheReadTokens ?? 0,
-                          cacheWriteInputTokens: total.inputTokenDetails?.cacheWriteTokens ?? 0,
-                          reasoningTokens: total.outputTokenDetails?.reasoningTokens ?? 0,
-                          totalTokens: (total.inputTokens ?? 0) + (total.outputTokens ?? 0),
-                      }
-                    : null
+                spent ??
+                    (total && (total.inputTokens || total.outputTokens)
+                        ? {
+                              inputTokens: total.inputTokens ?? 0,
+                              outputTokens: total.outputTokens ?? 0,
+                              cachedInputTokens: total.inputTokenDetails?.cacheReadTokens ?? 0,
+                              cacheWriteInputTokens: total.inputTokenDetails?.cacheWriteTokens ?? 0,
+                              reasoningTokens: total.outputTokenDetails?.reasoningTokens ?? 0,
+                              totalTokens: (total.inputTokens ?? 0) + (total.outputTokens ?? 0),
+                          }
+                        : null)
             );
         } catch (err) {
             console.warn('[Subagent] Failed to record run usage:', err);
